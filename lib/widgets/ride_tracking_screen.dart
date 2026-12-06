@@ -8,9 +8,9 @@ import 'package:latlong2/latlong.dart';
 import '../app_constants.dart';
 import '../models/trip_models.dart';
 import '../services/location_service.dart';
+import '../services/nominatim_service.dart';
 import '../services/osrm_service.dart';
 import '../utils/geo_utils.dart';
-import 'location_search_sheet.dart';
 import 'trip_info_sheet.dart';
 
 class RideTrackingScreen extends StatefulWidget {
@@ -23,6 +23,12 @@ class RideTrackingScreen extends StatefulWidget {
 class _RideTrackingScreenState extends State<RideTrackingScreen> {
   final MapController _mapController = MapController();
   final LocationService _locationService = LocationService();
+  final TextEditingController _searchController = TextEditingController();
+  final FocusNode _searchFocusNode = FocusNode();
+  final List<PlaceSuggestion> _searchSuggestions = [];
+  Timer? _searchDebounce;
+  bool _isSearchingPlaces = false;
+  int _searchRequestId = 0;
 
   // Positions
   LatLng _riderPosition = AppConstants.riderStart;
@@ -68,6 +74,9 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
     _rideTimer?.cancel();
     _pickupPauseTimer?.cancel();
     _notificationTimer?.cancel();
+    _searchDebounce?.cancel();
+    _searchController.dispose();
+    _searchFocusNode.dispose();
     super.dispose();
   }
 
@@ -162,94 +171,91 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
     final speedKmh = AppConstants.riderSpeedKmh;
     final deltaKmPerTick = (speedKmh / 3600.0) * (intervalMs / 1000.0);
 
-    _rideTimer = Timer.periodic(
-      const Duration(milliseconds: intervalMs),
-      (timer) {
-        if (!mounted) {
-          timer.cancel();
-          return;
-        }
+    _rideTimer = Timer.periodic(const Duration(milliseconds: intervalMs), (
+      timer,
+    ) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
 
-        final nextDistance = _distanceTraveledKm + deltaKmPerTick;
+      final nextDistance = _distanceTraveledKm + deltaKmPerTick;
 
-        // Pause for 5-10s when the rider reaches the nearest road point to the user.
-        final pickupDist = _pickupDistanceKm;
-        if (!_notifiedUserPickup &&
-            pickupDist != null &&
-            nextDistance >= pickupDist) {
-          timer.cancel();
-          final pickupPoint = interpolateAlongPolyline(
-            _routePoints,
-            distanceKm: pickupDist,
-          );
-          setState(() {
-            _notifiedUserPickup = true;
-            _isWaitingAtPickup = true;
-            _distanceTraveledKm = pickupDist;
-            _riderPosition = pickupPoint.point;
-            _riderBearing = pickupPoint.bearing;
-          });
-          _triggerInAppNotification(
-            title: 'Rider Arrived Near You!',
-            subtitle:
-                '${AppConstants.driverName} (${AppConstants.carModel} • ${AppConstants.plateNumber}) has arrived at the nearest road to your location.',
-          );
-          _pickupPauseTimer?.cancel();
-          _pickupPauseTimer = Timer(AppConstants.pickupWaitDuration, () {
-            if (!mounted || _tripStatus != TripStatus.inProgress) return;
-            setState(() {
-              _isWaitingAtPickup = false;
-            });
-            _startRideTimer();
-          });
-          return;
-        }
-
-        if (nextDistance >= _totalRouteDistanceKm) {
-          timer.cancel();
-          _completeRide();
-          return;
-        }
-
-        final interpolated = interpolateAlongPolyline(
+      // Pause for 5-10s when the rider reaches the nearest road point to the user.
+      final pickupDist = _pickupDistanceKm;
+      if (!_notifiedUserPickup &&
+          pickupDist != null &&
+          nextDistance >= pickupDist) {
+        timer.cancel();
+        final pickupPoint = interpolateAlongPolyline(
           _routePoints,
-          distanceKm: nextDistance,
+          distanceKm: pickupDist,
         );
-
-        final userLoc = _userPosition ?? _defaultUserPosition;
-        final distToUserKm = haversineKm(interpolated.point, userLoc);
-
         setState(() {
-          _distanceTraveledKm = nextDistance;
-          _riderPosition = interpolated.point;
-          _riderBearing = interpolated.bearing;
+          _notifiedUserPickup = true;
+          _isWaitingAtPickup = true;
+          _distanceTraveledKm = pickupDist;
+          _riderPosition = pickupPoint.point;
+          _riderBearing = pickupPoint.bearing;
         });
-
-        // Fallback proximity check if no leg boundary was available
-        if (!_notifiedUserPickup &&
-            pickupDist == null &&
-            distToUserKm <= 0.08) {
-          timer.cancel();
+        _triggerInAppNotification(
+          title: 'Rider Arrived Near You!',
+          subtitle:
+              '${AppConstants.driverName} (${AppConstants.carModel} • ${AppConstants.plateNumber}) has arrived at the nearest road to your location.',
+        );
+        _pickupPauseTimer?.cancel();
+        _pickupPauseTimer = Timer(AppConstants.pickupWaitDuration, () {
+          if (!mounted || _tripStatus != TripStatus.inProgress) return;
           setState(() {
-            _notifiedUserPickup = true;
-            _isWaitingAtPickup = true;
+            _isWaitingAtPickup = false;
           });
-          _triggerInAppNotification(
-            title: 'Rider Arrived Near You!',
-            subtitle:
-                '${AppConstants.driverName} (${AppConstants.carModel} • ${AppConstants.plateNumber}) has arrived at the nearest road to your location.',
-          );
-          _pickupPauseTimer?.cancel();
-          _pickupPauseTimer = Timer(AppConstants.pickupWaitDuration, () {
-            if (!mounted || _tripStatus != TripStatus.inProgress) return;
-            setState(() {
-              _isWaitingAtPickup = false;
-            });
-            _startRideTimer();
+          _startRideTimer();
+        });
+        return;
+      }
+
+      if (nextDistance >= _totalRouteDistanceKm) {
+        timer.cancel();
+        _completeRide();
+        return;
+      }
+
+      final interpolated = interpolateAlongPolyline(
+        _routePoints,
+        distanceKm: nextDistance,
+      );
+
+      final userLoc = _userPosition ?? _defaultUserPosition;
+      final distToUserKm = haversineKm(interpolated.point, userLoc);
+
+      setState(() {
+        _distanceTraveledKm = nextDistance;
+        _riderPosition = interpolated.point;
+        _riderBearing = interpolated.bearing;
+      });
+
+      // Fallback proximity check if no leg boundary was available
+      if (!_notifiedUserPickup && pickupDist == null && distToUserKm <= 0.08) {
+        timer.cancel();
+        setState(() {
+          _notifiedUserPickup = true;
+          _isWaitingAtPickup = true;
+        });
+        _triggerInAppNotification(
+          title: 'Rider Arrived Near You!',
+          subtitle:
+              '${AppConstants.driverName} (${AppConstants.carModel} • ${AppConstants.plateNumber}) has arrived at the nearest road to your location.',
+        );
+        _pickupPauseTimer?.cancel();
+        _pickupPauseTimer = Timer(AppConstants.pickupWaitDuration, () {
+          if (!mounted || _tripStatus != TripStatus.inProgress) return;
+          setState(() {
+            _isWaitingAtPickup = false;
           });
-        }
-      },
-    );
+          _startRideTimer();
+        });
+      }
+    });
   }
 
   /// Completes the ride, resets the map/UI, and shows a completion dialog.
@@ -312,10 +318,7 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
             Text(
               'You have arrived at $completedDest.',
               textAlign: TextAlign.center,
-              style: const TextStyle(
-                fontSize: 14,
-                color: Color(0xFF4B5563),
-              ),
+              style: const TextStyle(fontSize: 14, color: Color(0xFF4B5563)),
             ),
             const SizedBox(height: 16),
             Container(
@@ -365,10 +368,7 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
                 ),
                 child: const Text(
                   'Done',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                 ),
               ),
             ),
@@ -494,9 +494,7 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
                       _notifiedUserPickup = false;
                     });
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text('Ride has been cancelled.'),
-                      ),
+                      const SnackBar(content: Text('Ride has been cancelled.')),
                     );
                   },
                   style: ElevatedButton.styleFrom(
@@ -555,22 +553,44 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
     );
   }
 
-  /// Opens destination search dialog.
-  Future<void> _openSearch() async {
-    final PlaceSuggestion? selected = await showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (_) => const LocationSearchSheet(),
-    );
-
-    if (selected != null) {
-      _setDestination(selected.latLng, name: selected.displayName);
+  void _onSearchChanged(String query) {
+    _searchDebounce?.cancel();
+    final requestId = ++_searchRequestId;
+    setState(() {
+      _searchSuggestions.clear();
+      _isSearchingPlaces = query.trim().isNotEmpty;
+    });
+    if (query.trim().isEmpty) {
+      setState(() => _isSearchingPlaces = false);
+      return;
     }
+    _searchDebounce = Timer(const Duration(milliseconds: 500), () async {
+      final results = await NominatimService.search(query);
+      if (!mounted || requestId != _searchRequestId) return;
+      setState(() {
+        _searchSuggestions
+          ..clear()
+          ..addAll(results);
+        _isSearchingPlaces = false;
+      });
+    });
+  }
+
+  void _selectSearchSuggestion(PlaceSuggestion suggestion) {
+    _searchFocusNode.unfocus();
+    _searchDebounce?.cancel();
+    setState(() {
+      _searchController.text = suggestion.displayName;
+      _searchSuggestions.clear();
+    });
+    _setDestination(suggestion.latLng, name: suggestion.displayName);
   }
 
   double get _remainingDistanceKm =>
-      (_totalRouteDistanceKm - _distanceTraveledKm).clamp(0.0, _totalRouteDistanceKm);
+      (_totalRouteDistanceKm - _distanceTraveledKm).clamp(
+        0.0,
+        _totalRouteDistanceKm,
+      );
 
   double get _remainingDurationMin {
     if (_totalRouteDistanceKm <= 0) return 0.0;
@@ -580,7 +600,8 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final isRideActive = _tripStatus == TripStatus.inProgress ||
+    final isRideActive =
+        _tripStatus == TripStatus.inProgress ||
         _tripStatus == TripStatus.arrived;
 
     return Scaffold(
@@ -610,7 +631,8 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
               // Tile Layer
               TileLayer(
                 urlTemplate: AppConstants.osmTileUrl,
-                userAgentPackageName: 'com.example.simple_real_time_ride_tracking_app',
+                userAgentPackageName:
+                    'com.example.simple_real_time_ride_tracking_app',
               ),
 
               // Polyline Layer (Blue road route)
@@ -642,8 +664,8 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
                           height: 44,
                           decoration: BoxDecoration(
                             shape: BoxShape.circle,
-                            color:
-                                const Color(0xFF10B981).withValues(alpha: 0.25),
+                            color: const Color(0xFF10B981)
+                                .withValues(alpha: 0.25),
                             border: Border.all(
                               color: const Color(0xFF10B981),
                               width: 2.2,
@@ -697,8 +719,10 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
                             decoration: BoxDecoration(
                               shape: BoxShape.circle,
                               color: const Color(0xFF007AFF),
-                              border:
-                                  Border.all(color: Colors.white, width: 2.5),
+                              border: Border.all(
+                                color: Colors.white,
+                                width: 2.5,
+                              ),
                             ),
                           ),
                         ],
@@ -893,7 +917,8 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
                           vertical: 2,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFF10B981).withValues(alpha: 0.25),
+                          color: const Color(0xFF10B981)
+                              .withValues(alpha: 0.25),
                           borderRadius: BorderRadius.circular(6),
                         ),
                         child: const Text(
@@ -910,10 +935,7 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
                   const SizedBox(height: 3),
                   Text(
                     _notifSubtitle,
-                    style: TextStyle(
-                      color: Colors.grey[300],
-                      fontSize: 12.5,
-                    ),
+                    style: TextStyle(color: Colors.grey[300], fontSize: 12.5),
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -949,8 +971,8 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
     final arrivesText = _tripStatus == TripStatus.arrived
         ? 'Arrived at destination'
         : _isWaitingAtPickup
-            ? 'Waiting near you • Resuming shortly'
-            : 'Arrives in ${min < 1 ? 1 : min} min';
+        ? 'Waiting near you • Resuming shortly'
+        : 'Arrives in ${min < 1 ? 1 : min} min';
 
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
@@ -1024,48 +1046,116 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
 
   /// Top floating search bar before ride begins.
   Widget _buildTopSearchBar() {
-    return GestureDetector(
-      onTap: _openSearch,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.1),
-              blurRadius: 16,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        child: Row(
-          children: [
-            const Icon(Icons.search, color: Color(0xFF007AFF), size: 22),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Text(
-                _destinationName ?? 'Search or tap map for destination...',
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w500,
-                  color: _destinationName != null
-                      ? const Color(0xFF1F2937)
-                      : Colors.grey[500],
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          height: 50,
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          decoration: BoxDecoration(
+            color: Colors.white,
+            borderRadius: BorderRadius.circular(20),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.1),
+                blurRadius: 16,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Row(
+            children: [
+              const Icon(Icons.search, color: Color(0xFF007AFF), size: 22),
+              const SizedBox(width: 10),
+              Expanded(
+                child: TextField(
+                  controller: _searchController,
+                  focusNode: _searchFocusNode,
+                  onChanged: _onSearchChanged,
+                  textInputAction: TextInputAction.search,
+                  decoration: InputDecoration(
+                    hintText:
+                        _destinationName ??
+                        'Search or tap map for destination...',
+                    hintStyle: TextStyle(fontSize: 14, color: Colors.grey[500]),
+                    border: InputBorder.none,
+                    isDense: true,
+                    contentPadding: EdgeInsets.zero,
+                  ),
+                  style: const TextStyle(
+                    fontSize: 14,
+                    color: Color(0xFF1F2937),
+                  ),
+                  onSubmitted: (query) {
+                    _searchDebounce?.cancel();
+                    _onSearchChanged(query);
+                  },
                 ),
               ),
-            ),
-            if (_isLoadingRoute)
-              const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2),
-              ),
-          ],
+              if (_isSearchingPlaces)
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+              if (_searchController.text.isNotEmpty && !_isSearchingPlaces)
+                GestureDetector(
+                  onTap: () {
+                    _searchController.clear();
+                    _onSearchChanged('');
+                  },
+                  child: Icon(Icons.close, size: 20, color: Colors.grey[600]),
+                ),
+              if (_isLoadingRoute)
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+            ],
+          ),
         ),
-      ),
+        if (_searchSuggestions.isNotEmpty)
+          Container(
+            constraints: const BoxConstraints(maxHeight: 300),
+            margin: const EdgeInsets.only(top: 8),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(16),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.14),
+                  blurRadius: 16,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+            ),
+            child: ListView.separated(
+              shrinkWrap: true,
+              padding: EdgeInsets.zero,
+              itemCount: _searchSuggestions.length,
+              separatorBuilder: (_, __) =>
+                  Divider(height: 1, color: Colors.grey[200]),
+              itemBuilder: (_, index) {
+                final suggestion = _searchSuggestions[index];
+                return ListTile(
+                  dense: true,
+                  leading: const Icon(
+                    Icons.location_on_outlined,
+                    color: Color(0xFF007AFF),
+                  ),
+                  title: Text(
+                    suggestion.displayName,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 13),
+                  ),
+                  onTap: () => _selectSearchSuggestion(suggestion),
+                );
+              },
+            ),
+          ),
+      ],
     );
   }
 
@@ -1122,10 +1212,7 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
                     const SizedBox(height: 2),
                     Text(
                       'Est. $estMin min ($distKm km)',
-                      style: TextStyle(
-                        fontSize: 13,
-                        color: Colors.grey[600],
-                      ),
+                      style: TextStyle(fontSize: 13, color: Colors.grey[600]),
                     ),
                   ],
                 ),
@@ -1149,10 +1236,7 @@ class _RideTrackingScreenState extends State<RideTrackingScreen> {
               icon: const Icon(Icons.navigation_rounded, size: 20),
               label: const Text(
                 'Start Ride',
-                style: TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
               ),
             ),
           ),

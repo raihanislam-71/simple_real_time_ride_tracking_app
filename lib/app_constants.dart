@@ -22,7 +22,7 @@ class AppConstants {
   static const String nominatimUserAgent = 'RideTrackingApp/1.0';
 
   /// Rider animation speed along the route.
-  static const double riderSpeedKmh = 60.0;
+  static const double riderSpeedKmh = 40.0;
   static const Duration animationInterval = Duration(milliseconds: 33);
   static const Duration pickupWaitDuration = Duration(seconds: 7);
 
@@ -30,7 +30,7 @@ class AppConstants {
   static const double initialZoom = 14.5;
 
   /// Default driver / trip details shown in the bottom info sheet.
-  static const String driverName = 'Sarah Wilson';
+  static const String driverName = 'Raihan islam';
   static const String carModel = 'mercedes';
   static const String plateNumber = 'ABC1234';
   static const String rating = '4.9';
